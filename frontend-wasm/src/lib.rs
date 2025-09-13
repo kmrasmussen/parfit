@@ -10,6 +10,7 @@ use js_sys;
 thread_local! {
     static EC_HEAP: RefCell<Vec<EventContainer>> = RefCell::new(vec![]);
     static WS_CONNECTION: RefCell<Option<WebSocket>> = RefCell::new(None);
+    static ON_NEW_EVENT: RefCell<Option<js_sys::Function>> = RefCell::new(None);
 }
 
 #[wasm_bindgen(start)]
@@ -17,14 +18,36 @@ pub fn main() {
     console_error_panic_hook::set_once();
 }
 
-pub fn add_ec_to_local_heap(ec: EventContainer) -> Result<(), JsValue> {
+// Central entry point for all heap insertions
+fn local_heap_manager(ec: EventContainer) -> Result<(), JsValue> {
+    // Add to heap
     EC_HEAP.with(|list| {
         let mut list = list.borrow_mut();
         list.push(ec.clone());
+        
+        // Notify React about the new event
+        ON_NEW_EVENT.with(|cb| {
+            if let Some(callback) = &*cb.borrow() {
+                let event_json = serde_json::to_string(&ec).unwrap();
+                let _ = callback.call1(&JsValue::undefined(), &JsValue::from_str(&event_json));
+            }
+        });
+        
         Ok(())
     })
 }
 
+#[wasm_bindgen]
+pub fn set_event_callback(callback: js_sys::Function) {
+    ON_NEW_EVENT.with(|cb| {
+        *cb.borrow_mut() = Some(callback);
+    });
+}
+
+// Remove the old add_ec_to_local_heap function - use local_heap_manager instead
+pub fn add_ec_to_local_heap(ec: EventContainer) -> Result<(), JsValue> {
+    local_heap_manager(ec)
+}
 
 #[wasm_bindgen]
 pub fn connect_websocket(url: String) -> js_sys::Promise {
@@ -54,14 +77,14 @@ pub fn connect_websocket(url: String) -> js_sys::Promise {
                 ws_for_onerror.set_onerror(Some(onerror_callback.as_ref().unchecked_ref()));
                 onerror_callback.forget();
                 
-                // Your existing message handler
+                // Message handler - now uses local_heap_manager
                 let onmessage_callback = Closure::wrap(Box::new(move |e: MessageEvent| {
                     if let Ok(msg) = e.data().dyn_into::<js_sys::JsString>() {
                         web_sys::console::log_1(&format!("WebSocket received: {}", msg).into());
                         let msg_str = msg.as_string().unwrap();
                         let ec: EventContainer = serde_json::from_str(&msg_str).unwrap();
                         web_sys::console::log_1(&format!("it was an ec: {:?}", ec).into());
-                        match add_ec_to_local_heap(ec) {
+                        match local_heap_manager(ec) {
                             Ok(()) => {
                                 web_sys::console::log_1(&"Successfully added EC to heap".into());
                             }
@@ -84,8 +107,8 @@ pub fn connect_websocket(url: String) -> js_sys::Promise {
             }
         }
     })
-}// Keep your current connect_websocket function
-// Add this new function:
+}
+
 #[wasm_bindgen]
 pub fn websocket_ready_state() -> Option<u16> {
     WS_CONNECTION.with(|conn| {
@@ -128,21 +151,7 @@ pub fn send_latest_event() -> Result<(), JsValue> {
     })
 }
 
-#[wasm_bindgen]
-pub fn add_user_submission_local_heap(text: String) -> String {
-    let event = Event::UserTextSubmission { text };
-    let container = EC_HEAP.with(|list| {
-      let mut list = list.borrow_mut();
-      let new_container = if let Some(prev) = list.last() {
-        append_event(prev, &event)
-      } else {
-        make_root_container(&event)
-      };
-      list.push(new_container.clone());
-      new_container
-    });
-    serde_json::to_string(&container).unwrap()
-}
+
 
 
 #[wasm_bindgen]
@@ -154,24 +163,40 @@ pub fn port_text_message(text: String) -> Result<(), JsValue>  {
   Ok(())
 }
 
-#[wasm_bindgen]
-pub fn request_nonstreaming_assistant_message() -> String {
-    let event = Event::RequestNonstreamingAssistantMessage { };
-    let container = EC_HEAP.with(|list| {
-      let mut list = list.borrow_mut();
-      let new_container = if let Some(prev) = list.last() {
-        append_event(prev, &event)
-      } else {
-        make_root_container(&event)
-      };
-      list.push(new_container.clone());
-      new_container
-    });
-    serde_json::to_string(&container).unwrap()
-}
 
 
 #[wasm_bindgen]
 pub fn get_event_list() -> String {
   EC_HEAP.with(|list| serde_json::to_string(&*list.borrow()).unwrap())
+}
+
+// General function to add any event and send it through the heap manager
+fn add_event_to_heap(event: Event) -> EventContainer {
+    let container = EC_HEAP.with(|list| {
+        let list = list.borrow();
+        if let Some(prev) = list.last() {
+            append_event(prev, &event)
+        } else {
+            make_root_container(&event)
+        }
+    });
+    
+    // Send through heap manager - the ONLY insertion point
+    let _ = local_heap_manager(container.clone());
+    
+    container
+}
+
+#[wasm_bindgen]
+pub fn add_user_submission_local_heap(text: String) -> String {
+    let event = Event::UserTextSubmission { text };
+    let container = add_event_to_heap(event);
+    serde_json::to_string(&container).unwrap()
+}
+
+#[wasm_bindgen]
+pub fn request_nonstreaming_assistant_message() -> String {
+    let event = Event::RequestNonstreamingAssistantMessage { };
+    let container = add_event_to_heap(event);
+    serde_json::to_string(&container).unwrap()
 }

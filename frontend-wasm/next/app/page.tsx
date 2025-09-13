@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Button } from "@/components/ui/button"
 import init, { 
     add_user_submission_local_heap, 
@@ -8,12 +8,16 @@ import init, {
     send_latest_event,
     request_nonstreaming_assistant_message,
     port_text_message,
+    set_event_callback,
 } from '@/public/pkg/parfit_frontend_wasm.js';
 
 export default function Home() {
   const [isConnected, setIsConnected] = useState(false);
   const [input, setInput] = useState('');
+  const [events, setEvents] = useState<any[]>([]);
   const url = 'ws://localhost:8005';
+  
+  console.log('Current events state length:', events.length);
   
   const connectHandler = async () => {
     try {
@@ -24,6 +28,24 @@ export default function Home() {
       const initEnd = performance.now();
       
       console.log(`WASM init took ${(initEnd - initStart).toFixed(2)}ms`);
+      
+      set_event_callback((eventJson: string) => {
+        console.log('New event from WASM:', eventJson);
+        const event = JSON.parse(eventJson);
+        setEvents(prev => {
+          console.log('Previous events length:', prev.length);
+          const eventExists = prev.some(existingEvent => 
+            existingEvent.curr_hash === event.curr_hash
+          );
+          if (eventExists) {
+            console.log('Event already exists, skipping');
+            return prev;
+          }
+          const newEvents = [...prev, event];
+          console.log('Adding new event, new length:', newEvents.length);
+          return newEvents;
+        });
+      });
       
       await connect_websocket(url);
       console.log('WebSocket connected successfully!');
@@ -61,6 +83,17 @@ export default function Home() {
               autoFocus
             />
           </form>
+          
+          <div>
+            <h3>Events: ({events.length})</h3>
+            <div>
+              {events.map((event, index) => (
+                <pre key={event.curr_hash || index} style={{fontSize: '12px', margin: '5px 0'}}>
+                  {JSON.stringify(event, null, 2)}
+                </pre>
+              ))}
+            </div>
+          </div>
         </>
       )}
     </div>
