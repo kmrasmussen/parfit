@@ -3,6 +3,7 @@ members = [
     "shared",
     "backend",
     "frontend-wasm",
+    "backend-ws"
 ]
 
 resolver = "2"

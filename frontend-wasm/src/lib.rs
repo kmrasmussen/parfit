@@ -1,12 +1,58 @@
 use wasm_bindgen::prelude::*;
 use std::cell::RefCell;
 use shared::{Event, EventContainer, make_root_container, append_event}; 
-
 use console_error_panic_hook;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Request, RequestInit, RequestMode, Response};
+use web_sys::{Request, RequestInit, RequestMode, Response, WebSocket, MessageEvent};
 
+thread_local! {
+    static EC_HEAP: RefCell<Vec<EventContainer>> = RefCell::new(vec![]);
+    static WS_CONNECTION: RefCell<Option<WebSocket>> = RefCell::new(None);
+}
 
+#[wasm_bindgen(start)]
+pub fn main() {
+    console_error_panic_hook::set_once();
+}
+
+#[wasm_bindgen]
+pub fn connect_websocket(url: String) -> Result<(), JsValue> {
+    web_sys::console::log_1(&format!("Connecting to WebSocket: {}", url).into());
+    
+    let ws = WebSocket::new(&url)?;
+    
+    // Message handler
+    let onmessage_callback = Closure::wrap(Box::new(move |e: MessageEvent| {
+        if let Ok(msg) = e.data().dyn_into::<js_sys::JsString>() {
+            web_sys::console::log_1(&format!("WebSocket received: {}", msg).into());
+        }
+    }) as Box<dyn FnMut(MessageEvent)>);
+    ws.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));
+    onmessage_callback.forget();
+    
+    // Store the connection
+    WS_CONNECTION.with(|conn| {
+        *conn.borrow_mut() = Some(ws);
+    });
+    
+    web_sys::console::log_1(&"WebSocket connection initiated".into());
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn send_websocket_message(message: String) -> Result<(), JsValue> {
+    WS_CONNECTION.with(|conn| {
+        if let Some(ws) = &*conn.borrow() {
+            web_sys::console::log_1(&format!("Sending: {}", message).into());
+            ws.send_with_str(&message)
+        } else {
+            web_sys::console::log_1(&"No WebSocket connection".into());
+            Err(JsValue::from_str("No WebSocket connection"))
+        }
+    })
+}
+
+// ... rest of your existing functions stay the same ...
 
 #[wasm_bindgen]
 pub async fn sync_events_to_backend() -> Result<String, JsValue> {
@@ -33,15 +79,6 @@ pub async fn sync_events_to_backend() -> Result<String, JsValue> {
     let text = JsFuture::from(resp.text()?).await?;
     
     Ok(text.as_string().unwrap())
-}
-
-#[wasm_bindgen(start)]
-pub fn main() {
-    console_error_panic_hook::set_once();
-}
-
-thread_local! {
-  static EC_HEAP: RefCell<Vec<EventContainer>> = RefCell::new(vec![]);
 }
 
 #[wasm_bindgen]
