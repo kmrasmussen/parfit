@@ -17,9 +17,6 @@ pub fn main() {
 pub fn add_ec_to_local_heap(ec: EventContainer) -> Result<(), JsValue> {
     EC_HEAP.with(|list| {
         let mut list = list.borrow_mut();
-        if list.len() >= 10000 {  // Example limit
-            return Err(JsValue::from_str("Heap full"));
-        }
         list.push(ec.clone());
         Ok(())
     })
@@ -110,6 +107,23 @@ pub fn add_user_submission_local_heap(text: String) -> String {
     });
     serde_json::to_string(&container).unwrap()
 }
+
+#[wasm_bindgen]
+pub fn request_nonstreaming_assistant_message() -> String {
+    let event = Event::RequestNonstreamingAssistantMessage { };
+    let container = EC_HEAP.with(|list| {
+      let mut list = list.borrow_mut();
+      let new_container = if let Some(prev) = list.last() {
+        append_event(prev, &event)
+      } else {
+        make_root_container(&event)
+      };
+      list.push(new_container.clone());
+      new_container
+    });
+    serde_json::to_string(&container).unwrap()
+}
+
 
 #[wasm_bindgen]
 pub fn get_event_list() -> String {

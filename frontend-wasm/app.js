@@ -2,8 +2,8 @@ import init, {
     add_user_submission_local_heap, 
     get_event_list, 
     connect_websocket, 
-    send_websocket_message, 
     send_latest_event,
+    request_nonstreaming_assistant_message,
 } from './pkg/frontend_wasm.js';
 
 async function run() {
@@ -25,6 +25,15 @@ async function run() {
         try {
             const result = await send_latest_event();
             console.log('send latest event result', result);
+        } catch (error) {
+            output.textContent = "Send event error: " + error;
+        }
+    };
+  
+    document.getElementById('reqRequestBtn').onclick = async () => {
+        try {
+            const result = await request_nonstreaming_assistant_message();
+            console.log('adding assistant request result', result);
         } catch (error) {
             output.textContent = "Send event error: " + error;
         }
