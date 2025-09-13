@@ -1,5 +1,5 @@
 [package]
-name = "frontend-wasm"
+name = "parfit-frontend-wasm"
 description = "rustwasm for browser client for temporally fine-grained human AI collaboration"
 license = "apache2"
 version = "0.1.0"

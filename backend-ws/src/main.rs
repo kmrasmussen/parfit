@@ -2,7 +2,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use futures_util::{StreamExt, SinkExt};
 use shared::{append_event,EventContainer,Event,MachineOutput,SideEffect};
-use shared::chat_completions::{ChatCompletionRequestBody};
+use shared::chat_completions::{ChatCompletionRequestBody, ChatCompletion};
 use tokio::sync::{RwLock, mpsc, watch};
 use std::sync::{Arc};
 use std::collections::HashMap;
@@ -10,7 +10,11 @@ use shared::utils::{event_containers_to_messages};
 
 #[tokio::main]
 async fn main() {
-    println!("starting echo server");
+    if std::env::var("OPENROUTER_API_KEY").is_err() {
+      eprintln!("Error: OPENROUTER_API_KEY environment variable is required");
+      std::process::exit(1);
+    }
+    println!("starting parfit server");
     let listener = TcpListener::bind("127.0.0.1:8005").await.unwrap();
     println!("echo server listening on 127.0.0.1:8005");
     
@@ -161,6 +165,45 @@ async fn handle_echo_connection(stream: TcpStream) {
         }
     });
     
+    let (sideeffector_sender, mut sideeffector_receiver) = mpsc::channel::<SideEffect>(10000);
+  tokio::spawn(async move {
+  while let Some(se) = sideeffector_receiver.recv().await {
+    println!("sideeffector received {:?}", se);
+    match se {
+      SideEffect::ChatCompletionRequest(chat_completion_request) => {
+        println!("wow got chat completion request {:?}", chat_completion_request);
+        
+        let client = reqwest::Client::new();
+        let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_else(|_| "".to_string());
+        
+        match client
+          .post("https://openrouter.ai/api/v1/chat/completions")
+          .header("Content-Type", "application/json")
+          .header("Authorization", format!("Bearer {}", api_key))
+          .json(&chat_completion_request)
+          .send()
+          .await 
+        {
+          Ok(response) => {
+            match response.json::<ChatCompletion>().await {
+              Ok(completion) => {
+                println!("got structured completion: {:?}", completion);
+                // Handle the structured response here
+                // You might want to send this back through another channel
+              }
+              Err(e) => {
+                println!("error deserializing completion response: {}", e);
+              }
+            }
+          }
+          Err(e) => {
+            println!("error making openrouter request: {}", e);
+          }
+        }
+      }
+    }
+  }
+});    
     let worker_heap = Arc::clone(&ec_heap);
     let worker2manager_sender = manager_sender.clone();
     tokio::spawn(async move {
@@ -175,16 +218,12 @@ async fn handle_echo_connection(stream: TcpStream) {
                 match machine_output_opt {
                   Some(MachineOutput { ec: new_ec_opt, side_effect: side_effect_opt }) => {
                     if let Some(output_ec) = new_ec_opt {
-                        println!("Machine output ec: {:?}", output_ec);
-                        worker2manager_sender.send(output_ec.clone()).await.unwrap();
-                        ws_ec_sender.send(output_ec.clone()).await.unwrap();
+                      println!("Machine output ec: {:?}", output_ec);
+                      worker2manager_sender.send(output_ec.clone()).await.unwrap();
+                      ws_ec_sender.send(output_ec.clone()).await.unwrap();
                     }
                     if let Some(side_effect) = side_effect_opt {
-                      match side_effect {
-                        SideEffect::ChatCompletionRequest(chat_completion_request) => {
-                          println!("wow got chat completion request {:?}", chat_completion_request);
-                        }
-                      }
+                      sideeffector_sender.send(side_effect).await.unwrap();
                     }
                   }
                   None => {
