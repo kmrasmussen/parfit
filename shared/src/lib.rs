@@ -1,0 +1,40 @@
+use serde::{Serialize, Deserialize};
+use blake3;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub enum Event {
+    UserTextSubmission { text: String },
+    StartEvent { text: String, age: i32 },
+    EndEvent { text: String, name: String },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EventContainer {
+    pub event: Event,
+    pub prev_hash: Option<String>,
+    pub curr_hash: String,
+}
+
+pub fn hash_event(event: &Event) -> String {
+    let json = serde_json::to_string(event).unwrap();
+    blake3::hash(json.as_bytes()).to_hex().to_string()
+}
+
+pub fn make_root_container(event: &Event) -> EventContainer {
+    EventContainer {
+        event: event.clone(),
+        prev_hash: None,
+        curr_hash: hash_event(event),
+    }
+}
+
+pub fn append_event(prev_container: &EventContainer, next_event: &Event) -> EventContainer {
+    let next_event_hash = hash_event(next_event);
+    let prehash = format!("{}|{}", prev_container.curr_hash, next_event_hash);
+    let hash = blake3::hash(prehash.as_bytes()).to_hex().to_string();
+    EventContainer {
+        event: next_event.clone(),
+        prev_hash: Some(prev_container.curr_hash.clone()),
+        curr_hash: hash,
+    }
+}
