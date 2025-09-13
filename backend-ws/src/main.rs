@@ -8,16 +8,28 @@ use std::sync::{Arc};
 use std::collections::HashMap;
 use shared::utils::{event_containers_to_messages};
 
+use tokio::signal;
+
 #[tokio::main]
 async fn main() {
     if std::env::var("OPENROUTER_API_KEY").is_err() {
       eprintln!("Error: OPENROUTER_API_KEY environment variable is required");
       std::process::exit(1);
     }
+    
     println!("starting parfit server");
     let listener = TcpListener::bind("127.0.0.1:8005").await.unwrap();
     println!("echo server listening on 127.0.0.1:8005");
     
+    tokio::select! {
+        _ = run_server(listener) => {},
+        _ = signal::ctrl_c() => {
+            println!("Received shutdown signal, exiting gracefully");
+        }
+    }
+}
+
+async fn run_server(listener: TcpListener) {
     loop {
         let result = listener.accept().await;
         match result {

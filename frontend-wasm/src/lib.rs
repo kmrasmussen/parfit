@@ -2,7 +2,10 @@ use wasm_bindgen::prelude::*;
 use std::cell::RefCell;
 use shared::{Event, EventContainer, make_root_container, append_event}; 
 use console_error_panic_hook;
-use web_sys::{WebSocket, MessageEvent};
+use wasm_bindgen::JsCast;
+
+use web_sys::{WebSocket, MessageEvent, ErrorEvent};
+use js_sys;
 
 thread_local! {
     static EC_HEAP: RefCell<Vec<EventContainer>> = RefCell::new(vec![]);
@@ -22,39 +25,72 @@ pub fn add_ec_to_local_heap(ec: EventContainer) -> Result<(), JsValue> {
     })
 }
 
+
 #[wasm_bindgen]
-pub fn connect_websocket(url: String) -> Result<(), JsValue> {
-    web_sys::console::log_1(&format!("Connecting to WebSocket: {}", url).into());
-    
-    let ws = WebSocket::new(&url)?;
-    
-    // Message handler
-    let onmessage_callback = Closure::wrap(Box::new(move |e: MessageEvent| {
-        if let Ok(msg) = e.data().dyn_into::<js_sys::JsString>() {
-            web_sys::console::log_1(&format!("WebSocket received: {}", msg).into());
-            let msg_str = msg.as_string().unwrap();
-            let ec: EventContainer = serde_json::from_str(&msg_str).unwrap();
-            web_sys::console::log_1(&format!("it was an ec: {:?}", ec).into());
-            match add_ec_to_local_heap(ec) {
-              Ok(()) => {
-                web_sys::console::log_1(&"Successfully added EC to heap".into());
-              }
-              Err(e) => {
-                web_sys::console::log_1(&format!("Failed to add EC to heap: {:?}", e).into());
-              }
+pub fn connect_websocket(url: String) -> js_sys::Promise {
+    js_sys::Promise::new(&mut |resolve, reject| {
+        let ws_result = WebSocket::new(&url);
+        
+        match ws_result {
+            Ok(ws) => {
+                // Clone references for the closures
+                let ws_for_onopen = ws.clone();
+                let ws_for_onerror = ws.clone();
+                let ws_for_onmessage = ws.clone();
+                
+                // Set up onopen handler to resolve the promise
+                let onopen_callback = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+                    web_sys::console::log_1(&"WebSocket connected successfully".into());
+                    let _ = resolve.call0(&JsValue::undefined());
+                }) as Box<dyn FnMut(web_sys::Event)>);
+                ws_for_onopen.set_onopen(Some(onopen_callback.as_ref().unchecked_ref()));
+                onopen_callback.forget();
+                
+                // Set up onerror handler to reject the promise
+                let onerror_callback = Closure::wrap(Box::new(move |_e: ErrorEvent| {
+                    web_sys::console::log_1(&"WebSocket connection failed".into());
+                    let _ = reject.call1(&JsValue::undefined(), &JsValue::from_str("Connection failed"));
+                }) as Box<dyn FnMut(ErrorEvent)>);
+                ws_for_onerror.set_onerror(Some(onerror_callback.as_ref().unchecked_ref()));
+                onerror_callback.forget();
+                
+                // Your existing message handler
+                let onmessage_callback = Closure::wrap(Box::new(move |e: MessageEvent| {
+                    if let Ok(msg) = e.data().dyn_into::<js_sys::JsString>() {
+                        web_sys::console::log_1(&format!("WebSocket received: {}", msg).into());
+                        let msg_str = msg.as_string().unwrap();
+                        let ec: EventContainer = serde_json::from_str(&msg_str).unwrap();
+                        web_sys::console::log_1(&format!("it was an ec: {:?}", ec).into());
+                        match add_ec_to_local_heap(ec) {
+                            Ok(()) => {
+                                web_sys::console::log_1(&"Successfully added EC to heap".into());
+                            }
+                            Err(e) => {
+                                web_sys::console::log_1(&format!("Failed to add EC to heap: {:?}", e).into());
+                            }
+                        }
+                    }
+                }) as Box<dyn FnMut(MessageEvent)>);
+                ws_for_onmessage.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));
+                onmessage_callback.forget();
+                
+                // Store the connection
+                WS_CONNECTION.with(|conn| {
+                    *conn.borrow_mut() = Some(ws);
+                });
+            }
+            Err(e) => {
+                let _ = reject.call1(&JsValue::undefined(), &e);
             }
         }
-    }) as Box<dyn FnMut(MessageEvent)>);
-    ws.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));
-    onmessage_callback.forget();
-    
-    // Store the connection
+    })
+}// Keep your current connect_websocket function
+// Add this new function:
+#[wasm_bindgen]
+pub fn websocket_ready_state() -> Option<u16> {
     WS_CONNECTION.with(|conn| {
-        *conn.borrow_mut() = Some(ws);
-    });
-    
-    web_sys::console::log_1(&"WebSocket connection initiated".into());
-    Ok(())
+        conn.borrow().as_ref().map(|ws| ws.ready_state())
+    })
 }
 
 #[wasm_bindgen]
@@ -106,6 +142,16 @@ pub fn add_user_submission_local_heap(text: String) -> String {
       new_container
     });
     serde_json::to_string(&container).unwrap()
+}
+
+
+#[wasm_bindgen]
+pub fn port_text_message(text: String) -> Result<(), JsValue>  {
+  add_user_submission_local_heap(text);
+  send_latest_event()?;
+  request_nonstreaming_assistant_message();
+  send_latest_event()?;
+  Ok(())
 }
 
 #[wasm_bindgen]
