@@ -1,10 +1,12 @@
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use futures_util::{StreamExt, SinkExt};
-use shared::{append_event,EventContainer,Event};
+use shared::{append_event,EventContainer,Event,MachineOutput,SideEffect};
+use shared::chat_completions::{ChatCompletionRequestBody};
 use tokio::sync::{RwLock, mpsc, watch};
 use std::sync::{Arc};
 use std::collections::HashMap;
+use shared::utils::{event_containers_to_messages};
 
 #[tokio::main]
 async fn main() {
@@ -27,7 +29,7 @@ async fn main() {
     }
 }
 
-fn machine(ecs: &[EventContainer]) -> Option<EventContainer> {
+fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
   let hash_to_index: HashMap<&String, usize> = ecs
     .iter()
     .enumerate()
@@ -35,14 +37,33 @@ fn machine(ecs: &[EventContainer]) -> Option<EventContainer> {
     .collect();
 
   let mut successors: HashMap<&String, Vec<&String>> = HashMap::new();
+  
   for ec in ecs {
-    if let Some(ref prev_hash) = ec.prev_hash {
-      successors
-        .entry(prev_hash)
-        .or_insert_with(Vec::new)
-        .push(&ec.curr_hash);
-    }
+      if let Some(ref prev_hash) = ec.prev_hash {
+          successors
+              .entry(prev_hash)
+              .or_insert_with(Vec::new)
+              .push(&ec.curr_hash);
+      }
   }
+
+  let backtrace_chat = |from_hash: String| -> Vec<EventContainer> {
+    let mut result = Vec::new();
+    let mut current_hash = Some(from_hash);
+      
+    while let Some(hash) = current_hash {
+     if let Some(&index) = hash_to_index.get(&hash) {
+       let ec = &ecs[index];
+       if matches!(ec.event, Event::UserTextSubmission { .. } | Event::NonstreamingChatCompletion { .. }) {
+         result.push(ec.clone());
+       }
+       current_hash = ec.prev_hash.clone();
+     } else {
+       break;
+     }
+    }
+    result
+  };
 
   for ec in ecs {
     match ec.event {
@@ -63,7 +84,44 @@ fn machine(ecs: &[EventContainer]) -> Option<EventContainer> {
             text: "readit".to_string()
           };
           let receipt_ec = append_event(&ec, &receipt);
-          return Some(receipt_ec);
+          return Some(MachineOutput { ec: Some(receipt_ec), side_effect: None });
+        }
+      }
+      Event::RequestNonstreamingAssistantMessage {} => {
+        println!("hey");
+        let has_genstarted_successor = successors
+          .get(&ec.curr_hash)
+          .unwrap_or(&vec![])
+          .iter()
+          .any(|succ_hash| {
+            if let Some(&idx) = hash_to_index.get(succ_hash) {
+              matches!(ecs[idx].event, Event::AssistantMessageGenerationStartedEvent { .. })
+            } else {
+              false
+            }
+          });
+        if !has_genstarted_successor {
+          /*
+           * TODO: think hard about all the conditions we require before we are willing to do a
+           * request for real - what ways could we end up making many requests of the same by
+           * accident?
+           * * */
+          let genstarted_event = Event::AssistantMessageGenerationStartedEvent {};
+          println!("OK, GOTTA CALL THEM OPENROUTER NOW");
+          let genstarted_ec = append_event(&ec, &genstarted_event);
+          let convo_ecs = backtrace_chat(ec.curr_hash.clone());
+          let messages = event_containers_to_messages(&convo_ecs);
+          println!("CONVO: {:?}", convo_ecs);
+          println!("msgs! {:?}", messages);
+          let json_msgs = serde_json::to_string(&messages).unwrap();
+          println!("msgs json: {}", json_msgs); 
+          let chat_completions_request_body = ChatCompletionRequestBody {
+            model: "openai/gpt-4.1-nano".to_string(),
+            tools: None,
+            messages: messages
+          };
+          let completion_side_effect = SideEffect::ChatCompletionRequest(chat_completions_request_body);
+          return Some(MachineOutput { ec: Some(genstarted_ec), side_effect : Some(completion_side_effect) });
         }
       }
       _ => {}
@@ -113,12 +171,21 @@ async fn handle_echo_connection(stream: TcpStream) {
                 println!("worker watched some ec: {:?}", watch_ec);
                 let worker_ec_heap = worker_heap.read().await;
                 println!("worker sees {} ecs in its echeap", worker_ec_heap.len());
-                let machine_output = machine(&worker_ec_heap);
-                match machine_output {
-                  Some(output_ec) => {
-                    println!("Machine output ec: {:?}", output_ec);
-                    worker2manager_sender.send(output_ec.clone()).await.unwrap();
-                    ws_ec_sender.send(output_ec.clone()).await.unwrap();
+                let machine_output_opt = machine(&worker_ec_heap);
+                match machine_output_opt {
+                  Some(MachineOutput { ec: new_ec_opt, side_effect: side_effect_opt }) => {
+                    if let Some(output_ec) = new_ec_opt {
+                        println!("Machine output ec: {:?}", output_ec);
+                        worker2manager_sender.send(output_ec.clone()).await.unwrap();
+                        ws_ec_sender.send(output_ec.clone()).await.unwrap();
+                    }
+                    if let Some(side_effect) = side_effect_opt {
+                      match side_effect {
+                        SideEffect::ChatCompletionRequest(chat_completion_request) => {
+                          println!("wow got chat completion request {:?}", chat_completion_request);
+                        }
+                      }
+                    }
                   }
                   None => {
                     println!("Machine output no ec");

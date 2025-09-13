@@ -1,11 +1,27 @@
 use serde::{Serialize, Deserialize};
 use blake3;
+use chat_completions::{ChatCompletion, ChatCompletionRequestBody};
+pub mod chat_completions;
+pub mod utils;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineOutput {
+  pub ec: Option<EventContainer>,
+  pub side_effect: Option<SideEffect>
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SideEffect {
+  ChatCompletionRequest(ChatCompletionRequestBody),
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Event {
     UserTextSubmission { text: String },
     Receipt  { text: String },
     RequestNonstreamingAssistantMessage {},
+    AssistantMessageGenerationStartedEvent {},
+    NonstreamingChatCompletion { chat_completion: ChatCompletion },
     StartEvent { text: String, age: i32 },
     EndEvent { text: String, name: String },
 }
