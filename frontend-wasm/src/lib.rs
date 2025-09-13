@@ -25,6 +25,9 @@ pub fn connect_websocket(url: String) -> Result<(), JsValue> {
     let onmessage_callback = Closure::wrap(Box::new(move |e: MessageEvent| {
         if let Ok(msg) = e.data().dyn_into::<js_sys::JsString>() {
             web_sys::console::log_1(&format!("WebSocket received: {}", msg).into());
+            let msg_str = msg.as_string().unwrap();
+            let ec: EventContainer = serde_json::from_str(&msg_str).unwrap();
+            web_sys::console::log_1(&format!("it was an ec: {:?}", ec).into());
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     ws.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));

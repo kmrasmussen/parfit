@@ -85,7 +85,8 @@ async fn handle_echo_connection(stream: TcpStream) {
     let (ws_ec_sender, mut ws_ec_receiver) = mpsc::channel::<EventContainer>(10000);
     tokio::spawn(async move {
       while let Some(ec) = ws_ec_receiver.recv().await {
-        ws_sender.send(Message::Text(format!("hey we want to send you an ec {:?}", ec).to_string())).await.unwrap();
+       let json_msg = serde_json::to_string(&ec).unwrap();
+       ws_sender.send(Message::Text(json_msg)).await.unwrap();
       }
     });
     let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
