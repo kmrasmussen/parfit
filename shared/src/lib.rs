@@ -5,6 +5,7 @@ use blake3;
 pub enum Event {
     UserTextSubmission { text: String },
     Receipt  { text: String },
+    RequestNonstreamingAssistantMessage {},
     StartEvent { text: String, age: i32 },
     EndEvent { text: String, name: String },
 }

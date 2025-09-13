@@ -2,8 +2,7 @@ use wasm_bindgen::prelude::*;
 use std::cell::RefCell;
 use shared::{Event, EventContainer, make_root_container, append_event}; 
 use console_error_panic_hook;
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{Request, RequestInit, RequestMode, Response, WebSocket, MessageEvent};
+use web_sys::{WebSocket, MessageEvent};
 
 thread_local! {
     static EC_HEAP: RefCell<Vec<EventContainer>> = RefCell::new(vec![]);
@@ -13,6 +12,17 @@ thread_local! {
 #[wasm_bindgen(start)]
 pub fn main() {
     console_error_panic_hook::set_once();
+}
+
+pub fn add_ec_to_local_heap(ec: EventContainer) -> Result<(), JsValue> {
+    EC_HEAP.with(|list| {
+        let mut list = list.borrow_mut();
+        if list.len() >= 10000 {  // Example limit
+            return Err(JsValue::from_str("Heap full"));
+        }
+        list.push(ec.clone());
+        Ok(())
+    })
 }
 
 #[wasm_bindgen]
@@ -28,6 +38,14 @@ pub fn connect_websocket(url: String) -> Result<(), JsValue> {
             let msg_str = msg.as_string().unwrap();
             let ec: EventContainer = serde_json::from_str(&msg_str).unwrap();
             web_sys::console::log_1(&format!("it was an ec: {:?}", ec).into());
+            match add_ec_to_local_heap(ec) {
+              Ok(()) => {
+                web_sys::console::log_1(&"Successfully added EC to heap".into());
+              }
+              Err(e) => {
+                web_sys::console::log_1(&format!("Failed to add EC to heap: {:?}", e).into());
+              }
+            }
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     ws.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));
@@ -55,44 +73,30 @@ pub fn send_websocket_message(message: String) -> Result<(), JsValue> {
     })
 }
 
-// ... rest of your existing functions stay the same ...
-
 #[wasm_bindgen]
-pub async fn sync_events_to_backend() -> Result<String, JsValue> {
-    web_sys::console::log_1(&"trying to sync".into());
+pub fn send_latest_event() -> Result<(), JsValue> {
+    let message = EC_HEAP.with(|list| {
+        let list = list.borrow();
+        if let Some(latest_ec) = list.last() {
+            serde_json::to_string(latest_ec).map_err(|e| JsValue::from_str(&e.to_string()))
+        } else {
+            Err(JsValue::from_str("No events in heap"))
+        }
+    })?;
     
-    let event_list = EC_HEAP.with(|list| list.borrow().clone());
-    
-    web_sys::console::log_1(&format!("syncing {} events", event_list.len()).into());
-    
-    let json_string = serde_json::to_string(&event_list).unwrap();
-    web_sys::console::log_1(&format!("JSON being sent: {}", json_string).into());
-    
-    let opts = RequestInit::new();
-    opts.set_method("POST");
-    opts.set_mode(RequestMode::Cors);
-    opts.set_body(&JsValue::from_str(&json_string));
-    
-    let request = Request::new_with_str_and_init("http://127.0.0.1:3000/events", &opts)?;
-    request.headers().set("Content-Type", "application/json")?;
-    
-    let window = web_sys::window().unwrap();
-    let resp_value = JsFuture::from(window.fetch_with_request(&request)).await?;
-    let resp: Response = resp_value.dyn_into().unwrap();
-    let text = JsFuture::from(resp.text()?).await?;
-    
-    Ok(text.as_string().unwrap())
+    WS_CONNECTION.with(|conn| {
+        if let Some(ws) = &*conn.borrow() {
+            web_sys::console::log_1(&format!("Sending latest EC: {}", message).into());
+            ws.send_with_str(&message)
+        } else {
+            web_sys::console::log_1(&"No WebSocket connection".into());
+            Err(JsValue::from_str("No WebSocket connection"))
+        }
+    })
 }
 
 #[wasm_bindgen]
-pub fn create_event_json() -> String {
-    let event = Event::StartEvent { text: "heyo".into(), age: 32 };
-    let container = make_root_container(&event);
-    serde_json::to_string(&container).unwrap()
-}
-
-#[wasm_bindgen]
-pub fn add_user_submission(text: String) -> String {
+pub fn add_user_submission_local_heap(text: String) -> String {
     let event = Event::UserTextSubmission { text };
     let container = EC_HEAP.with(|list| {
       let mut list = list.borrow_mut();
