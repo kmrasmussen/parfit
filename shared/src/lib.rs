@@ -4,6 +4,7 @@ use blake3;
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Event {
     UserTextSubmission { text: String },
+    Receipt  { text: String },
     StartEvent { text: String, age: i32 },
     EndEvent { text: String, name: String },
 }

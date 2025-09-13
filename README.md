@@ -34,4 +34,7 @@ cd frontend-wasm
 wasm-pack build --target web
 python3 -m http.server 8544
 
+or to watch
+cargo watch -c -s "wasm-pack build --target web"
+
 
