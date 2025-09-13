@@ -1,7 +1,7 @@
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use futures_util::{StreamExt, SinkExt};
-use shared::{append_event,EventContainer,Event,MachineOutput,SideEffect};
+use shared::{append_event,EventContainer,append_event_only_hash,Event,MachineOutput,SideEffect, ChatCompletionRequestSideEffect};
 use shared::chat_completions::{ChatCompletionRequestBody, ChatCompletion};
 use tokio::sync::{RwLock, mpsc, watch};
 use std::sync::{Arc};
@@ -124,7 +124,11 @@ fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
             tools: None,
             messages: messages
           };
-          let completion_side_effect = SideEffect::ChatCompletionRequest(chat_completions_request_body);
+          let completion_side_effect = ChatCompletionRequestSideEffect {
+            request_body: chat_completions_request_body,
+            callback_hash: genstarted_ec.curr_hash.clone(),
+          };
+          let completion_side_effect = SideEffect::ChatCompletionRequest(completion_side_effect);
           return Some(MachineOutput { ec: Some(genstarted_ec), side_effect : Some(completion_side_effect) });
         }
       }
@@ -136,42 +140,44 @@ fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
 }
 
 async fn handle_echo_connection(stream: TcpStream) {
-    let ws_stream = match accept_async(stream).await {
-        Ok(ws) => ws,
-        Err(e) => {
-            println!("WebSocket handshake failed: {}", e);
-            return;
-        }
-    };
-    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
-    let (ws_ec_sender, mut ws_ec_receiver) = mpsc::channel::<EventContainer>(10000);
-    tokio::spawn(async move {
-      while let Some(ec) = ws_ec_receiver.recv().await {
-       let json_msg = serde_json::to_string(&ec).unwrap();
-       ws_sender.send(Message::Text(json_msg)).await.unwrap();
+  let ws_stream = match accept_async(stream).await {
+      Ok(ws) => ws,
+      Err(e) => {
+          println!("WebSocket handshake failed: {}", e);
+          return;
       }
-    });
-    let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
-    let (manager_sender, mut manager_receiver) = mpsc::channel::<EventContainer>(10000);
-    let (watch_tx, mut watch_rx) = watch::channel::<Option<EventContainer>>(None);
+  };
+  let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+  let (ws_ec_sender, mut ws_ec_receiver) = mpsc::channel::<EventContainer>(10000);
+  tokio::spawn(async move {
+    while let Some(ec) = ws_ec_receiver.recv().await {
+     let json_msg = serde_json::to_string(&ec).unwrap();
+     ws_sender.send(Message::Text(json_msg)).await.unwrap();
+    }
+  });
+  let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
+  let (manager_sender, mut manager_receiver) = mpsc::channel::<EventContainer>(10000);
+  let (watch_tx, mut watch_rx) = watch::channel::<Option<EventContainer>>(None);
+  
+  let manager_heap = Arc::clone(&ec_heap);
+  tokio::spawn(async move {
+      while let Some(ec) = manager_receiver.recv().await {
+          // Clone before moving into the vec
+          let ec_clone = ec.clone();
+          manager_heap.write().await.push(ec.clone()); 
+          ws_ec_sender.send(ec.clone()).await.unwrap();
+          watch_tx.send(Some(ec_clone)).unwrap();
+      }
+  });
     
-    let manager_heap = Arc::clone(&ec_heap);
-    tokio::spawn(async move {
-        while let Some(ec) = manager_receiver.recv().await {
-            // Clone before moving into the vec
-            let ec_clone = ec.clone();
-            manager_heap.write().await.push(ec); 
-            watch_tx.send(Some(ec_clone)).unwrap();
-        }
-    });
-    
-    let (sideeffector_sender, mut sideeffector_receiver) = mpsc::channel::<SideEffect>(10000);
+  let (sideeffector_sender, mut sideeffector_receiver) = mpsc::channel::<SideEffect>(10000);
+  let sideeffector_manager_heap_sender_clone = manager_sender.clone();
   tokio::spawn(async move {
   while let Some(se) = sideeffector_receiver.recv().await {
     println!("sideeffector received {:?}", se);
     match se {
-      SideEffect::ChatCompletionRequest(chat_completion_request) => {
-        println!("wow got chat completion request {:?}", chat_completion_request);
+      SideEffect::ChatCompletionRequest(chat_completion_request_side_effect) => {
+        println!("wow got chat completion request {:?}", chat_completion_request_side_effect);
         
         let client = reqwest::Client::new();
         let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_else(|_| "".to_string());
@@ -180,7 +186,7 @@ async fn handle_echo_connection(stream: TcpStream) {
           .post("https://openrouter.ai/api/v1/chat/completions")
           .header("Content-Type", "application/json")
           .header("Authorization", format!("Bearer {}", api_key))
-          .json(&chat_completion_request)
+          .json(&chat_completion_request_side_effect.request_body)
           .send()
           .await 
         {
@@ -190,6 +196,9 @@ async fn handle_echo_connection(stream: TcpStream) {
                 println!("got structured completion: {:?}", completion);
                 // Handle the structured response here
                 // You might want to send this back through another channel
+                let completion_event = Event::NonstreamingChatCompletion { chat_completion: completion };
+                let completion_ec = append_event_only_hash(chat_completion_request_side_effect.callback_hash.clone(), &completion_event);
+                sideeffector_manager_heap_sender_clone.send(completion_ec).await.unwrap();
               }
               Err(e) => {
                 println!("error deserializing completion response: {}", e);
@@ -198,12 +207,7 @@ async fn handle_echo_connection(stream: TcpStream) {
           }
           Err(e) => {
             println!("error making openrouter request: {}", e);
-          }
-        }
-      }
-    }
-  }
-});    
+          }}}}}});    
     let worker_heap = Arc::clone(&ec_heap);
     let worker2manager_sender = manager_sender.clone();
     tokio::spawn(async move {
@@ -220,7 +224,6 @@ async fn handle_echo_connection(stream: TcpStream) {
                     if let Some(output_ec) = new_ec_opt {
                       println!("Machine output ec: {:?}", output_ec);
                       worker2manager_sender.send(output_ec.clone()).await.unwrap();
-                      ws_ec_sender.send(output_ec.clone()).await.unwrap();
                     }
                     if let Some(side_effect) = side_effect_opt {
                       sideeffector_sender.send(side_effect).await.unwrap();

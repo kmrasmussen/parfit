@@ -11,8 +11,14 @@ pub struct MachineOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionRequestSideEffect {
+  pub request_body: ChatCompletionRequestBody,
+  pub callback_hash: String
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SideEffect {
-  ChatCompletionRequest(ChatCompletionRequestBody),
+  ChatCompletionRequest(ChatCompletionRequestSideEffect),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -53,6 +59,17 @@ pub fn append_event(prev_container: &EventContainer, next_event: &Event) -> Even
     EventContainer {
         event: next_event.clone(),
         prev_hash: Some(prev_container.curr_hash.clone()),
+        curr_hash: hash,
+    }
+}
+
+pub fn append_event_only_hash(prev_hash: String, next_event: &Event) -> EventContainer {
+    let next_event_hash = hash_event(next_event);
+    let prehash = format!("{}|{}", prev_hash, next_event_hash);
+    let hash = blake3::hash(prehash.as_bytes()).to_hex().to_string();
+    EventContainer {
+        event: next_event.clone(),
+        prev_hash: Some(prev_hash),
         curr_hash: hash,
     }
 }
