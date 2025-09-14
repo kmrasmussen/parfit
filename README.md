@@ -37,4 +37,10 @@ python3 -m http.server 8544
 or to watch
 cargo watch -c -s "wasm-pack build --target web"
 
+# Next frontend
+To make the rust frontend wasm build into the next use
+cargo watch -c -s "wasm-pack build --target web --out-dir next/public/pkg"
 
+and run the next frontend using
+cd next
+pnpm run dev
