@@ -2,7 +2,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use futures_util::{StreamExt, SinkExt};
 use shared::{append_event,EventContainer,append_event_only_hash,Event,MachineOutput,SideEffect, ChatCompletionRequestSideEffect};
-use shared::chat_completions::{ChatCompletionRequestBody, ChatCompletion};
+use shared::chat_completions::{ChatCompletionRequestBody, ChatCompletion, ChatCompletionTool};
 use tokio::sync::{RwLock, mpsc, watch};
 use std::sync::{Arc};
 use std::collections::HashMap;
@@ -78,7 +78,41 @@ fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
        break;
      }
     }
+    result.reverse();
     result
+  };
+
+  let backtrace_scoped_tools = |from_hash: String| -> Option<Vec<ChatCompletionTool>> {
+    let mut result = Vec::new();
+    let mut current_hash = Some(from_hash);
+    
+    while let Some(hash) = current_hash {
+      if let Some(&index) = hash_to_index.get(&hash) {
+        let ec = &ecs[index];
+        
+        match &ec.event {
+          Event::ScopedChatCompletionToolSchema { .. } => {
+            result.push(ec.clone());
+            current_hash = ec.prev_hash.clone();
+          }
+          Event::ChatCompletionToolSchemaScope { .. } => {
+            current_hash = ec.prev_hash.clone();
+          }
+          Event::CloseChatCompletionToolSchemaScope { tool_schema_scope_hash } => {
+            current_hash = tool_schema_scope_hash.clone().or(ec.prev_hash.clone());
+          }
+          _ => {
+            current_hash = ec.prev_hash.clone();
+          }
+        }
+      } else {
+        break;
+      }
+    }
+    
+    result.reverse();
+    let tools: Option<Vec<ChatCompletionTool>> = if result.is_empty() { None } else { Some(result.into_iter().filter_map(|ec| match &ec.event { Event::ScopedChatCompletionToolSchema { tool_schema, .. } => Some(tool_schema.clone()), _ => None }).collect()) };
+    tools
   };
 
   for ec in ecs {
@@ -131,9 +165,11 @@ fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
           println!("msgs! {:?}", messages);
           let json_msgs = serde_json::to_string(&messages).unwrap();
           println!("msgs json: {}", json_msgs); 
+          let backtraced_tools = backtrace_scoped_tools(ec.curr_hash.clone());
+          println!("backtraced tools! {:?}", backtraced_tools);
           let chat_completions_request_body = ChatCompletionRequestBody {
-            model: "openai/gpt-4.1-nano".to_string(),
-            tools: None,
+            model: "deepseek/deepseek-chat-v3.1".to_string(),
+            tools: backtraced_tools,
             messages: messages
           };
           let completion_side_effect = ChatCompletionRequestSideEffect {
@@ -153,18 +189,18 @@ fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
 
 async fn handle_echo_connection(stream: TcpStream) {
   let ws_stream = match accept_async(stream).await {
-      Ok(ws) => ws,
-      Err(e) => {
-          println!("WebSocket handshake failed: {}", e);
-          return;
-      }
+    Ok(ws) => ws,
+    Err(e) => {
+      println!("WebSocket handshake failed: {}", e);
+      return;
+    }
   };
   let (mut ws_sender, mut ws_receiver) = ws_stream.split();
   let (ws_ec_sender, mut ws_ec_receiver) = mpsc::channel::<EventContainer>(10000);
   tokio::spawn(async move {
     while let Some(ec) = ws_ec_receiver.recv().await {
-     let json_msg = serde_json::to_string(&ec).unwrap();
-     ws_sender.send(Message::Text(json_msg)).await.unwrap();
+      let json_msg = serde_json::to_string(&ec).unwrap();
+      ws_sender.send(Message::Text(json_msg)).await.unwrap();
     }
   });
   let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
@@ -173,97 +209,111 @@ async fn handle_echo_connection(stream: TcpStream) {
   
   let manager_heap = Arc::clone(&ec_heap);
   tokio::spawn(async move {
-      while let Some(ec) = manager_receiver.recv().await {
-          // Clone before moving into the vec
-          let ec_clone = ec.clone();
-          manager_heap.write().await.push(ec.clone()); 
-          ws_ec_sender.send(ec.clone()).await.unwrap();
-          watch_tx.send(Some(ec_clone)).unwrap();
-      }
+    while let Some(ec) = manager_receiver.recv().await {
+      // Clone before moving into the vec
+      let ec_clone = ec.clone();
+      manager_heap.write().await.push(ec.clone()); 
+      ws_ec_sender.send(ec.clone()).await.unwrap();
+      watch_tx.send(Some(ec_clone)).unwrap();
+    }
   });
     
   let (sideeffector_sender, mut sideeffector_receiver) = mpsc::channel::<SideEffect>(10000);
   let sideeffector_manager_heap_sender_clone = manager_sender.clone();
   tokio::spawn(async move {
-  while let Some(se) = sideeffector_receiver.recv().await {
-    println!("sideeffector received {:?}", se);
-    match se {
-      SideEffect::ChatCompletionRequest(chat_completion_request_side_effect) => {
-        println!("wow got chat completion request {:?}", chat_completion_request_side_effect);
-        
-        let client = reqwest::Client::new();
-        let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_else(|_| "".to_string());
-        
-        match client
-          .post("https://openrouter.ai/api/v1/chat/completions")
-          .header("Content-Type", "application/json")
-          .header("Authorization", format!("Bearer {}", api_key))
-          .json(&chat_completion_request_side_effect.request_body)
-          .send()
-          .await 
-        {
-          Ok(response) => {
-            match response.json::<ChatCompletion>().await {
-              Ok(completion) => {
-                println!("got structured completion: {:?}", completion);
-                // Handle the structured response here
-                // You might want to send this back through another channel
-                let completion_event = Event::NonstreamingChatCompletion { chat_completion: completion };
-                let completion_ec = append_event_only_hash(chat_completion_request_side_effect.callback_hash.clone(), &completion_event);
-                sideeffector_manager_heap_sender_clone.send(completion_ec).await.unwrap();
-              }
-              Err(e) => {
-                println!("error deserializing completion response: {}", e);
-              }
-            }
-          }
-          Err(e) => {
-            println!("error making openrouter request: {}", e);
-          }}}}}});    
-    let worker_heap = Arc::clone(&ec_heap);
-    let worker2manager_sender = manager_sender.clone();
-    tokio::spawn(async move {
-        while watch_rx.changed().await.is_ok() {
-            // Clone the event to avoid holding the borrow across await
-            let watch_ec = watch_rx.borrow().clone();
-            if let Some(watch_ec) = watch_ec {
-                println!("worker watched some ec: {:?}", watch_ec);
-                let worker_ec_heap = worker_heap.read().await;
-                println!("worker sees {} ecs in its echeap", worker_ec_heap.len());
-                let machine_output_opt = machine(&worker_ec_heap);
-                match machine_output_opt {
-                  Some(MachineOutput { ec: new_ec_opt, side_effect: side_effect_opt }) => {
-                    if let Some(output_ec) = new_ec_opt {
-                      println!("Machine output ec: {:?}", output_ec);
-                      worker2manager_sender.send(output_ec.clone()).await.unwrap();
+    while let Some(se) = sideeffector_receiver.recv().await {
+      println!("sideeffector received {:?}", se);
+      match se {
+        SideEffect::ChatCompletionRequest(chat_completion_request_side_effect) => {
+          println!("wow got chat completion request {:?}", chat_completion_request_side_effect);
+          
+          let client = reqwest::Client::new();
+          let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_else(|_| "".to_string());
+          
+          match client
+            .post("https://openrouter.ai/api/v1/chat/completions")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {}", api_key))
+            .json(&chat_completion_request_side_effect.request_body)
+            .send()
+            .await 
+          {
+            Ok(response) => {
+              match response.text().await {
+                Ok(raw_text) => {
+                  println!("Raw response: {}", raw_text);
+                  
+                  match serde_json::from_str::<ChatCompletion>(&raw_text) {
+                    Ok(completion) => {
+                      println!("got structured completion: {:?}", completion);
+                      // Handle the structured response here
+                      // You might want to send this back through another channel
+                      let completion_event = Event::NonstreamingChatCompletion { chat_completion: completion };
+                      let completion_ec = append_event_only_hash(chat_completion_request_side_effect.callback_hash.clone(), &completion_event);
+                      sideeffector_manager_heap_sender_clone.send(completion_ec).await.unwrap();
                     }
-                    if let Some(side_effect) = side_effect_opt {
-                      sideeffector_sender.send(side_effect).await.unwrap();
+                    Err(e) => {
+                      println!("error deserializing completion response: {}", e);
                     }
-                  }
-                  None => {
-                    println!("Machine output no ec");
                   }
                 }
+                Err(e) => {
+                  println!("error making openrouter request: {}", e);
+                }
+              }
             }
-        }  
-    });
-    
-    
-    while let Some(msg_result) = ws_receiver.next().await {
-        match msg_result {
-            Ok(Message::Text(text)) => {
-                println!("Got text, trying to deserialize to EventContainer");
-                let ec: EventContainer = serde_json::from_str(&text).unwrap();
-                println!("we got an easy on the backend i think {:?}", ec);
-                // Send to manager
-                manager_sender.send(ec).await.unwrap();
+            Err(e) => {
+              println!("error making openrouter request: {}", e);
             }
-            Ok(Message::Close(_)) => break,
-            Err(_) => break,
-            _ => {}
+          }
         }
+      }
     }
+  });    
+  let worker_heap = Arc::clone(&ec_heap);
+  let worker2manager_sender = manager_sender.clone();
+  tokio::spawn(async move {
+    while watch_rx.changed().await.is_ok() {
+      // Clone the event to avoid holding the borrow across await
+      let watch_ec = watch_rx.borrow().clone();
+      if let Some(watch_ec) = watch_ec {
+        println!("worker watched some ec: {:?}", watch_ec);
+        let worker_ec_heap = worker_heap.read().await;
+        println!("worker sees {} ecs in its echeap", worker_ec_heap.len());
+        let machine_output_opt = machine(&worker_ec_heap);
+        match machine_output_opt {
+          Some(MachineOutput { ec: new_ec_opt, side_effect: side_effect_opt }) => {
+            if let Some(output_ec) = new_ec_opt {
+              println!("Machine output ec: {:?}", output_ec);
+              worker2manager_sender.send(output_ec.clone()).await.unwrap();
+            }
+            if let Some(side_effect) = side_effect_opt {
+              sideeffector_sender.send(side_effect).await.unwrap();
+            }
+          }
+          None => {
+            println!("Machine output no ec");
+          }
+        }
+      }
+    }  
+  });
     
-    println!("Echo connection closed");
+    
+  while let Some(msg_result) = ws_receiver.next().await {
+    match msg_result {
+      Ok(Message::Text(text)) => {
+        println!("Got text, trying to deserialize to EventContainer");
+        let ec: EventContainer = serde_json::from_str(&text).unwrap();
+        println!("we got an easy on the backend i think {:?}", ec);
+        // Send to manager
+        manager_sender.send(ec).await.unwrap();
+      }
+      Ok(Message::Close(_)) => break,
+      Err(_) => break,
+      _ => {}
+    }
+  }
+    
+  println!("Echo connection closed");
 }
