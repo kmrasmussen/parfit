@@ -44,11 +44,12 @@ pub struct SystemMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+// most specific versions first
 pub enum Message {
-  System(SystemMessage),
-  User(UserMessage),
   Assistant(AssistantMessage),
   Tool(ToolResponseMessage),
+  User(UserMessage),
+  System(SystemMessage),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

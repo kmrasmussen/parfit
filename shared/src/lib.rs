@@ -1,6 +1,6 @@
 use serde::{Serialize, Deserialize};
 use blake3;
-use chat_completions::{ChatCompletion, ChatCompletionRequestBody};
+use chat_completions::{ChatCompletion, ChatCompletionRequestBody,ChatCompletionTool};
 pub mod chat_completions;
 pub mod utils;
 
@@ -28,6 +28,9 @@ pub enum Event {
     RequestNonstreamingAssistantMessage {},
     AssistantMessageGenerationStartedEvent {},
     NonstreamingChatCompletion { chat_completion: ChatCompletion },
+    ChatCompletionToolSchemaScope {},
+    CloseChatCompletionToolSchemaScope { tool_schema_scope_hash: Option<String> },
+    ScopedChatCompletionToolSchema { tool_schema: ChatCompletionTool, tool_schema_scope_hash: String },
     StartEvent { text: String, age: i32 },
     EndEvent { text: String, name: String },
 }

@@ -1,6 +1,8 @@
 use wasm_bindgen::prelude::*;
+use std::collections::HashMap;
 use std::cell::RefCell;
 use shared::{Event, EventContainer, make_root_container, append_event}; 
+use shared::chat_completions::{ChatCompletionTool, FunctionSchema, FunctionParameters, PropertyDefinition};
 use console_error_panic_hook;
 use wasm_bindgen::JsCast;
 
@@ -12,6 +14,7 @@ thread_local! {
     static WS_CONNECTION: RefCell<Option<WebSocket>> = RefCell::new(None);
     static ON_NEW_EVENT: RefCell<Option<js_sys::Function>> = RefCell::new(None);
 }
+
 
 #[wasm_bindgen(start)]
 pub fn main() {
@@ -152,14 +155,66 @@ pub fn send_latest_event() -> Result<(), JsValue> {
 }
 
 
+pub fn get_tool_schema() -> ChatCompletionTool {
+  let start_timer_tool_schema = ChatCompletionTool {
+    tool_type: "function".to_string(),
+    function: FunctionSchema {
+        name: "start_timer".to_string(),
+        description: "Starts a countdown timer for a set number of minutes".to_string(),
+        parameters: FunctionParameters {
+            param_type: "object".to_string(),
+            properties: HashMap::from([
+                (
+                    "minutes".to_string(),
+                    PropertyDefinition {
+                        prop_type: "number".to_string(),
+                        description: "the number of minutes the timer should run".to_string(),
+                    }
+                ),
+                (
+                    "seconds".to_string(),
+                    PropertyDefinition {
+                        prop_type: "number".to_string(),
+                        description: "if the user wants a whole number of minutes set to 0 otherwise if the user wants a timer with more precision, eg two and a half minute, then set to the relevant number of seconds".to_string(),
+                    }
+                ),
+                (
+                    "label".to_string(),
+                    PropertyDefinition {
+                        prop_type: "string".to_string(),
+                        description: "make a short label based on what the user described, if the user gave no info just write Timer".to_string(),
+                    }
+                ),
+            ]),
+            required: vec!["minutes".to_string(), "seconds".to_string(), "label".to_string()],
+        },
+    },
+  };
+  start_timer_tool_schema
+}
 
 
 #[wasm_bindgen]
 pub fn port_text_message(text: String) -> Result<(), JsValue>  {
+  let tool_scope = Event::ChatCompletionToolSchemaScope {};
+  let tool_scope_ec = add_event_to_heap(tool_scope);
+  send_latest_event()?;
+  let tool_schema_event = Event::ScopedChatCompletionToolSchema { 
+    tool_schema: get_tool_schema(),
+    tool_schema_scope_hash: tool_scope_ec.curr_hash.clone()
+  };
+  add_event_to_heap(tool_schema_event);
+  send_latest_event()?;
   add_user_submission_local_heap(text);
   send_latest_event()?;
   request_nonstreaming_assistant_message();
   send_latest_event()?;
+  /*let close_scope = Event::CloseChatCompletionToolSchemaScope {
+        tool_schema_scope_hash: Some(tool_scope_ec.curr_hash.clone())
+  };
+  add_event_to_heap(close_scope);
+  send_latest_event()?;
+  */
   Ok(())
 }
 
@@ -187,7 +242,6 @@ fn add_event_to_heap(event: Event) -> EventContainer {
     container
 }
 
-#[wasm_bindgen]
 pub fn add_user_submission_local_heap(text: String) -> String {
     let event = Event::UserTextSubmission { text };
     let container = add_event_to_heap(event);
