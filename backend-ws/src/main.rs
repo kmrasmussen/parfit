@@ -74,11 +74,14 @@ async fn run_server(listener: TcpListener) {
     }
 }
 
-fn machine(state: &HeapState) -> Option<MachineOutput> {
+fn machine(state: &HeapState, eval_hash : String) -> Option<MachineOutput> {
   let hash_to_index = &state.hash_to_index;
   let ecs = &state.ecs;
   let successors = &state.successors;
-  
+
+  let eval_index = hash_to_index.get(&eval_hash)?;
+  let eval_ec = &ecs[*eval_index];
+
   let backtrace_chat = |from_hash: String| -> Vec<EventContainer> {
     let mut result = Vec::new();
     let mut current_hash = Some(from_hash);
@@ -131,73 +134,71 @@ fn machine(state: &HeapState) -> Option<MachineOutput> {
     tools
   };
 
-  for ec in ecs {
-    match ec.event {
-      Event::UserTextSubmission {..} => {
-        let has_receipt_successor = successors
-          .get(&ec.curr_hash)
-          .unwrap_or(&vec![])
-          .iter()
-          .any(|succ_hash| {
-            if let Some(&idx) = hash_to_index.get(succ_hash) {
-              matches!(ecs[idx].event, Event::Receipt { .. })
-            } else {
-              false
-            }
-          });
-        if !has_receipt_successor {
-          let receipt = Event::Receipt {
-            text: "readit".to_string()
-          };
-          let receipt_ec = append_event(&ec, &receipt);
-          return Some(MachineOutput { ec: Some(receipt_ec), side_effect: None });
-        }
+  match eval_ec.event {
+    Event::UserTextSubmission {..} => {
+      let has_receipt_successor = successors
+        .get(&eval_ec.curr_hash)
+        .unwrap_or(&vec![])
+        .iter()
+        .any(|succ_hash| {
+          if let Some(&idx) = hash_to_index.get(succ_hash) {
+            matches!(ecs[idx].event, Event::Receipt { .. })
+          } else {
+            false
+          }
+        });
+      if !has_receipt_successor {
+        let receipt = Event::Receipt {
+          text: "readit".to_string()
+        };
+        let receipt_ec = append_event(&eval_ec, &receipt);
+        return Some(MachineOutput { ec: Some(receipt_ec), side_effect: None });
       }
-      Event::RequestNonstreamingAssistantMessage {} => {
-        println!("hey");
-        let has_genstarted_successor = successors
-          .get(&ec.curr_hash)
-          .unwrap_or(&vec![])
-          .iter()
-          .any(|succ_hash| {
-            if let Some(&idx) = hash_to_index.get(succ_hash) {
-              matches!(ecs[idx].event, Event::AssistantMessageGenerationStartedEvent { .. })
-            } else {
-              false
-            }
-          });
-        if !has_genstarted_successor {
-          /*
-           * TODO: think hard about all the conditions we require before we are willing to do a
-           * request for real - what ways could we end up making many requests of the same by
-           * accident?
-           * * */
-          let genstarted_event = Event::AssistantMessageGenerationStartedEvent {};
-          println!("OK, GOTTA CALL THEM OPENROUTER NOW");
-          let genstarted_ec = append_event(&ec, &genstarted_event);
-          let convo_ecs = backtrace_chat(ec.curr_hash.clone());
-          let messages = event_containers_to_messages(&convo_ecs);
-          println!("CONVO: {:?}", convo_ecs);
-          println!("msgs! {:?}", messages);
-          let json_msgs = serde_json::to_string(&messages).unwrap();
-          println!("msgs json: {}", json_msgs); 
-          let backtraced_tools = backtrace_scoped_tools(ec.curr_hash.clone());
-          println!("backtraced tools! {:?}", backtraced_tools);
-          let chat_completions_request_body = ChatCompletionRequestBody {
-            model: "deepseek/deepseek-chat-v3.1".to_string(),
-            tools: backtraced_tools,
-            messages: messages
-          };
-          let completion_side_effect = ChatCompletionRequestSideEffect {
-            request_body: chat_completions_request_body,
-            callback_hash: genstarted_ec.curr_hash.clone(),
-          };
-          let completion_side_effect = SideEffect::ChatCompletionRequest(completion_side_effect);
-          return Some(MachineOutput { ec: Some(genstarted_ec), side_effect : Some(completion_side_effect) });
-        }
-      }
-      _ => {}
     }
+    Event::RequestNonstreamingAssistantMessage {} => {
+      println!("hey");
+      let has_genstarted_successor = successors
+        .get(&eval_ec.curr_hash)
+        .unwrap_or(&vec![])
+        .iter()
+        .any(|succ_hash| {
+          if let Some(&idx) = hash_to_index.get(succ_hash) {
+            matches!(ecs[idx].event, Event::AssistantMessageGenerationStartedEvent { .. })
+          } else {
+            false
+          }
+        });
+      if !has_genstarted_successor {
+        /*
+         * TODO: think hard about all the conditions we require before we are willing to do a
+         * request for real - what ways could we end up making many requests of the same by
+         * accident?
+         * * */
+        let genstarted_event = Event::AssistantMessageGenerationStartedEvent {};
+        println!("OK, GOTTA CALL THEM OPENROUTER NOW");
+        let genstarted_ec = append_event(&eval_ec, &genstarted_event);
+        let convo_ecs = backtrace_chat(eval_ec.curr_hash.clone());
+        let messages = event_containers_to_messages(&convo_ecs);
+        println!("CONVO: {:?}", convo_ecs);
+        println!("msgs! {:?}", messages);
+        let json_msgs = serde_json::to_string(&messages).unwrap();
+        println!("msgs json: {}", json_msgs); 
+        let backtraced_tools = backtrace_scoped_tools(eval_ec.curr_hash.clone());
+        println!("backtraced tools! {:?}", backtraced_tools);
+        let chat_completions_request_body = ChatCompletionRequestBody {
+          model: "deepseek/deepseek-chat-v3.1".to_string(),
+          tools: backtraced_tools,
+          messages: messages
+        };
+        let completion_side_effect = ChatCompletionRequestSideEffect {
+          request_body: chat_completions_request_body,
+          callback_hash: genstarted_ec.curr_hash.clone(),
+        };
+        let completion_side_effect = SideEffect::ChatCompletionRequest(completion_side_effect);
+        return Some(MachineOutput { ec: Some(genstarted_ec), side_effect : Some(completion_side_effect) });
+      }
+    }
+    _ => {}
   }
 
   None
@@ -222,7 +223,6 @@ async fn handle_echo_connection(stream: TcpStream) {
   let (manager_sender, mut manager_receiver) = mpsc::channel::<EventContainer>(10000);
   let (watch_tx, mut watch_rx) = watch::channel::<Option<EventContainer>>(None);
 
-  let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
   let heap_state = Arc::new(RwLock::new(HeapState::new()));
   let manager_heap_state = Arc::clone(&heap_state);
   tokio::spawn(async move {
@@ -231,7 +231,6 @@ async fn handle_echo_connection(stream: TcpStream) {
         let mut state = manager_heap_state.write().await;
         state.add_event(ec.clone());
       }
-      //manager_heap.write().await.push(ec.clone()); 
       ws_ec_sender.send(ec.clone()).await.unwrap();
       watch_tx.send(Some(ec)).unwrap();
     }
@@ -289,7 +288,6 @@ async fn handle_echo_connection(stream: TcpStream) {
       }
     }
   });    
-  let worker_heap = Arc::clone(&ec_heap);
   let worker2manager_sender = manager_sender.clone();
   let worker_heap_state = Arc::clone(&heap_state);
   tokio::spawn(async move {
@@ -301,7 +299,7 @@ async fn handle_echo_connection(stream: TcpStream) {
         let worker_heap_state_read = worker_heap_state.read().await;
         //let worker_ec_heap = worker_heap.read().await;
         //println!("worker sees {} ecs in its echeap", worker_ec_heap.len());
-        let machine_output_opt = machine(&worker_heap_state_read);
+        let machine_output_opt = machine(&worker_heap_state_read, watch_ec.curr_hash);
         match machine_output_opt {
           Some(MachineOutput { ec: new_ec_opt, side_effect: side_effect_opt }) => {
             if let Some(output_ec) = new_ec_opt {
