@@ -1,9 +1,9 @@
 [workspace]
 members = [
     "shared",
-    "backend",
     "frontend-wasm",
-    "backend-ws"
+    "backend-ws",
+    "apps/echo-server"
 ]
 
 resolver = "2"
