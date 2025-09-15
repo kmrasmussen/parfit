@@ -10,6 +10,35 @@ use shared::utils::{event_containers_to_messages};
 
 use tokio::signal;
 
+struct HeapState {
+  ecs: Vec<EventContainer>,
+  hash_to_index: HashMap<String, usize>,
+  successors: HashMap<String, Vec<String>>,
+}
+
+impl HeapState {
+  fn new() -> Self {
+    Self {
+      ecs: Vec::new(),
+      hash_to_index: HashMap::new(),
+      successors: HashMap::new(),
+    }
+  }
+
+  fn add_event(&mut self, ec: EventContainer) {
+    let index = self.ecs.len();
+    self.hash_to_index.insert(ec.curr_hash.clone(), index);
+    if let Some(prev_hash) = &ec.prev_hash {
+      self.successors
+        .entry(prev_hash.clone())
+        .or_insert_with(Vec::new)
+        .push(ec.curr_hash.clone());
+    }
+
+    self.ecs.push(ec);
+  }
+}
+
 #[tokio::main]
 async fn main() {
     if std::env::var("OPENROUTER_API_KEY").is_err() {
@@ -45,24 +74,11 @@ async fn run_server(listener: TcpListener) {
     }
 }
 
-fn machine(ecs: &[EventContainer]) -> Option<MachineOutput> {
-  let hash_to_index: HashMap<&String, usize> = ecs
-    .iter()
-    .enumerate()
-    .map(|(i,ec)| (&ec.curr_hash, i))
-    .collect();
-
-  let mut successors: HashMap<&String, Vec<&String>> = HashMap::new();
+fn machine(state: &HeapState) -> Option<MachineOutput> {
+  let hash_to_index = &state.hash_to_index;
+  let ecs = &state.ecs;
+  let successors = &state.successors;
   
-  for ec in ecs {
-      if let Some(ref prev_hash) = ec.prev_hash {
-          successors
-              .entry(prev_hash)
-              .or_insert_with(Vec::new)
-              .push(&ec.curr_hash);
-      }
-  }
-
   let backtrace_chat = |from_hash: String| -> Vec<EventContainer> {
     let mut result = Vec::new();
     let mut current_hash = Some(from_hash);
@@ -203,18 +219,21 @@ async fn handle_echo_connection(stream: TcpStream) {
       ws_sender.send(Message::Text(json_msg)).await.unwrap();
     }
   });
-  let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
   let (manager_sender, mut manager_receiver) = mpsc::channel::<EventContainer>(10000);
   let (watch_tx, mut watch_rx) = watch::channel::<Option<EventContainer>>(None);
-  
-  let manager_heap = Arc::clone(&ec_heap);
+
+  let ec_heap = Arc::new(RwLock::new(Vec::<EventContainer>::new()));
+  let heap_state = Arc::new(RwLock::new(HeapState::new()));
+  let manager_heap_state = Arc::clone(&heap_state);
   tokio::spawn(async move {
     while let Some(ec) = manager_receiver.recv().await {
-      // Clone before moving into the vec
-      let ec_clone = ec.clone();
-      manager_heap.write().await.push(ec.clone()); 
+      {
+        let mut state = manager_heap_state.write().await;
+        state.add_event(ec.clone());
+      }
+      //manager_heap.write().await.push(ec.clone()); 
       ws_ec_sender.send(ec.clone()).await.unwrap();
-      watch_tx.send(Some(ec_clone)).unwrap();
+      watch_tx.send(Some(ec)).unwrap();
     }
   });
     
@@ -272,15 +291,17 @@ async fn handle_echo_connection(stream: TcpStream) {
   });    
   let worker_heap = Arc::clone(&ec_heap);
   let worker2manager_sender = manager_sender.clone();
+  let worker_heap_state = Arc::clone(&heap_state);
   tokio::spawn(async move {
     while watch_rx.changed().await.is_ok() {
       // Clone the event to avoid holding the borrow across await
       let watch_ec = watch_rx.borrow().clone();
       if let Some(watch_ec) = watch_ec {
         println!("worker watched some ec: {:?}", watch_ec);
-        let worker_ec_heap = worker_heap.read().await;
-        println!("worker sees {} ecs in its echeap", worker_ec_heap.len());
-        let machine_output_opt = machine(&worker_ec_heap);
+        let worker_heap_state_read = worker_heap_state.read().await;
+        //let worker_ec_heap = worker_heap.read().await;
+        //println!("worker sees {} ecs in its echeap", worker_ec_heap.len());
+        let machine_output_opt = machine(&worker_heap_state_read);
         match machine_output_opt {
           Some(MachineOutput { ec: new_ec_opt, side_effect: side_effect_opt }) => {
             if let Some(output_ec) = new_ec_opt {
