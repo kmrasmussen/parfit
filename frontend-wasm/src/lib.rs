@@ -1,10 +1,12 @@
 use wasm_bindgen::prelude::*;
 use std::collections::HashMap;
 use std::cell::RefCell;
-use shared::{Event, EventContainer, make_root_container, append_event}; 
+use shared::{Event, EventContainer, make_root_container, append_event, ExecutionPolicy}; 
 use shared::chat_completions::{ChatCompletionTool, FunctionSchema, FunctionParameters, PropertyDefinition};
 use console_error_panic_hook;
 use wasm_bindgen::JsCast;
+use ed25519_dalek::{SigningKey, Signer};
+use rand::rngs::OsRng;
 
 use web_sys::{WebSocket, MessageEvent, ErrorEvent};
 use js_sys;
@@ -13,12 +15,45 @@ thread_local! {
     static EC_HEAP: RefCell<Vec<EventContainer>> = RefCell::new(vec![]);
     static WS_CONNECTION: RefCell<Option<WebSocket>> = RefCell::new(None);
     static ON_NEW_EVENT: RefCell<Option<js_sys::Function>> = RefCell::new(None);
+    static SIGNING_KEY: RefCell<Option<SigningKey>> = RefCell::new(None);
 }
-
 
 #[wasm_bindgen(start)]
 pub fn main() {
     console_error_panic_hook::set_once();
+    
+    // Initialize signing key
+    let mut csprng = OsRng{};
+    let signing_key = SigningKey::generate(&mut csprng);
+    
+    SIGNING_KEY.with(|sk| {
+        *sk.borrow_mut() = Some(signing_key);
+    });
+}
+
+// Helper to sign data
+fn sign_data(data: &[u8]) -> Result<String, JsValue> {
+    SIGNING_KEY.with(|sk| {
+        if let Some(signing_key) = &*sk.borrow() {
+            let signature = signing_key.sign(data);
+            Ok(hex::encode(signature.to_bytes()))
+        } else {
+            Err(JsValue::from_str("Signing key not initialized"))
+        }
+    })
+}
+
+// Get public key as hex
+#[wasm_bindgen]
+pub fn get_public_key() -> Result<String, JsValue> {
+    SIGNING_KEY.with(|sk| {
+        if let Some(signing_key) = &*sk.borrow() {
+            let verifying_key = signing_key.verifying_key();
+            Ok(hex::encode(verifying_key.to_bytes()))
+        } else {
+            Err(JsValue::from_str("Signing key not initialized"))
+        }
+    })
 }
 
 // Central entry point for all heap insertions
@@ -204,6 +239,11 @@ pub fn port_text_message(text: String) -> Result<(), JsValue>  {
     tool_schema_scope_hash: tool_scope_ec.curr_hash.clone()
   };
   add_event_to_heap(tool_schema_event);
+  send_latest_event()?;
+  let execution_policy = Event::ToolCallExecutionPolicy {
+    policy: ExecutionPolicy::LinearAndImmediate,
+  }; 
+  add_event_to_heap(execution_policy);
   send_latest_event()?;
   add_user_submission_local_heap(text);
   send_latest_event()?;

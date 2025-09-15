@@ -21,6 +21,11 @@ pub enum SideEffect {
   ChatCompletionRequest(ChatCompletionRequestSideEffect),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ExecutionPolicy {
+  LinearAndImmediate,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Event {
     UserTextSubmission { text: String },
@@ -31,6 +36,7 @@ pub enum Event {
     ChatCompletionToolSchemaScope {},
     CloseChatCompletionToolSchemaScope { tool_schema_scope_hash: Option<String> },
     ScopedChatCompletionToolSchema { tool_schema: ChatCompletionTool, tool_schema_scope_hash: String },
+    ToolCallExecutionPolicy { policy: ExecutionPolicy },
     StartEvent { text: String, age: i32 },
     EndEvent { text: String, name: String },
 }
